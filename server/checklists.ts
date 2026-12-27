@@ -18,7 +18,8 @@ type ChecklistRow = {
   owner_avatar: string | null
 }
 type LoadedChecklist = ChecklistRow & { access: Access; scope: Scope }
-type ItemRow = { id: number; checklist_id: number; text: string; checked: number; position: number }
+type ItemRow = { id: number; checklist_id: number; text: string; position: number }
+type CheckedItem = ItemRow & { checked: number | boolean }
 type ListRow = {
   id: number
   title: string
@@ -57,13 +58,15 @@ const statements = {
                  THEN (SELECT COUNT(*) FROM live_run_members v WHERE v.checklist_id = c.id AND v.invited_at IS NOT NULL AND v.joined_at IS NULL AND v.requested = 0)
                  ELSE 0 END AS live_invited,
             COUNT(ci.id) AS item_count,
-            COALESCE(SUM(CASE WHEN c.user_id <> @me AND m.joined_at IS NULL THEN ic.item_id IS NOT NULL ELSE ci.checked END), 0) AS checked_count
+            COALESCE(SUM(CASE WHEN ic.item_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS checked_count
        FROM checklists c
        JOIN users u ON u.id = c.user_id
        LEFT JOIN checklist_shares per ON per.grantee_id = @me AND per.checklist_id = c.id
        LEFT JOIN checklist_items ci ON ci.checklist_id = c.id
-       LEFT JOIN item_checks ic ON ic.item_id = ci.id AND ic.user_id = @me
        LEFT JOIN live_run_members m ON m.checklist_id = c.id AND m.user_id = @me
+       -- Whose checks count: the owner's in a common run, the viewer's in their own.
+       LEFT JOIN item_checks ic ON ic.item_id = ci.id
+         AND ic.user_id = CASE WHEN c.user_id = @me OR m.joined_at IS NOT NULL THEN c.user_id ELSE @me END
       WHERE c.user_id = @me OR per.id IS NOT NULL
       GROUP BY c.id
       ORDER BY c.updated_at DESC, c.id DESC`
@@ -79,32 +82,18 @@ const statements = {
   touchChecklist: db.prepare(`UPDATE checklists SET updated_at = datetime('now') WHERE id = ?`),
   deleteChecklist: db.prepare('DELETE FROM checklists WHERE id = ?'),
 
-  listItems: db.prepare('SELECT id, checklist_id, text, checked, position FROM checklist_items WHERE checklist_id = ? ORDER BY position ASC, id ASC'),
-  maxItemPosition: db.prepare('SELECT COALESCE(MAX(position), -1) AS maxPos FROM checklist_items WHERE checklist_id = ?'),
-  insertItem: db.prepare('INSERT INTO checklist_items (checklist_id, text, position) VALUES (?, ?, ?)'),
-  findItem: db.prepare('SELECT id, checklist_id, text, checked, position FROM checklist_items WHERE id = ?'),
-  updateItemText: db.prepare('UPDATE checklist_items SET text = ? WHERE id = ?'),
-  updateItemChecked: db.prepare('UPDATE checklist_items SET checked = ? WHERE id = ?'),
-  updateItemPosition: db.prepare('UPDATE checklist_items SET position = ? WHERE id = ?'),
-  deleteItem: db.prepare('DELETE FROM checklist_items WHERE id = ?'),
-  resetItems: db.prepare(`UPDATE checklist_items SET checked = 0 WHERE checklist_id = ?`),
-  markRunStarted: db.prepare(`UPDATE checklists SET run_started_at = datetime('now') WHERE id = ? AND run_started_at IS NULL`),
-  getRunStarted: db.prepare('SELECT run_started_at FROM checklists WHERE id = ?'),
-  clearRunStarted: db.prepare('UPDATE checklists SET run_started_at = NULL WHERE id = ?'),
-  insertRun: db.prepare(
-    `INSERT INTO checklist_runs (checklist_id, user_id, title, started_at, total_items, checked_items, personal)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  // One check store: item_checks rows keyed by whose checks they are — the owner's in a
+  // common run, the grantee's in their own. run_starts times whichever of those is active.
+  listItemsCommon: db.prepare(
+    `SELECT ci.id, ci.checklist_id, ci.text, ci.position,
+            EXISTS(SELECT 1 FROM item_checks k WHERE k.item_id = ci.id AND k.user_id = @owner) AS checked
+       FROM checklist_items ci WHERE ci.checklist_id = @id ORDER BY ci.position ASC, ci.id ASC`
   ),
-  snapshotRunItems: db.prepare(
-    `INSERT INTO checklist_run_items (run_id, text, checked, position)
-     SELECT ?, text, checked, position FROM checklist_items WHERE checklist_id = ?`
+  findItemCommon: db.prepare(
+    `SELECT ci.id, ci.checklist_id, ci.text, ci.position,
+            EXISTS(SELECT 1 FROM item_checks k WHERE k.item_id = ci.id AND k.user_id = @owner) AS checked
+       FROM checklist_items ci WHERE ci.id = @id`
   ),
-  copyItems: db.prepare(
-    `INSERT INTO checklist_items (checklist_id, text, checked, position)
-     SELECT ?, text, 0, position FROM checklist_items WHERE checklist_id = ?`
-  ),
-
-  // A user's own checks, for lists they aren't currently running with anyone.
   listItemsPersonal: db.prepare(
     `SELECT ci.id, ci.checklist_id, ci.text, ci.position,
             EXISTS(SELECT 1 FROM item_checks k WHERE k.item_id = ci.id AND k.user_id = @me) AS checked
@@ -115,18 +104,32 @@ const statements = {
             EXISTS(SELECT 1 FROM item_checks k WHERE k.item_id = ci.id AND k.user_id = @me) AS checked
        FROM checklist_items ci WHERE ci.id = @id`
   ),
-  setPersonalCheck: db.prepare('INSERT OR IGNORE INTO item_checks (item_id, user_id) VALUES (?, ?)'),
-  clearPersonalCheck: db.prepare('DELETE FROM item_checks WHERE item_id = ? AND user_id = ?'),
-  resetPersonalChecks: db.prepare(
+  maxItemPosition: db.prepare('SELECT COALESCE(MAX(position), -1) AS maxPos FROM checklist_items WHERE checklist_id = ?'),
+  insertItem: db.prepare('INSERT INTO checklist_items (checklist_id, text, position) VALUES (?, ?, ?)'),
+  findItem: db.prepare('SELECT id, checklist_id, text, position FROM checklist_items WHERE id = ?'),
+  updateItemText: db.prepare('UPDATE checklist_items SET text = ? WHERE id = ?'),
+  updateItemPosition: db.prepare('UPDATE checklist_items SET position = ? WHERE id = ?'),
+  deleteItem: db.prepare('DELETE FROM checklist_items WHERE id = ?'),
+  setCheck: db.prepare('INSERT OR IGNORE INTO item_checks (item_id, user_id) VALUES (?, ?)'),
+  clearCheck: db.prepare('DELETE FROM item_checks WHERE item_id = ? AND user_id = ?'),
+  resetChecks: db.prepare(
     'DELETE FROM item_checks WHERE user_id = ? AND item_id IN (SELECT id FROM checklist_items WHERE checklist_id = ?)'
   ),
-  markPersonalStarted: db.prepare('INSERT OR IGNORE INTO personal_run_starts (checklist_id, user_id) VALUES (?, ?)'),
-  getPersonalStarted: db.prepare('SELECT started_at FROM personal_run_starts WHERE checklist_id = ? AND user_id = ?'),
-  clearPersonalStarted: db.prepare('DELETE FROM personal_run_starts WHERE checklist_id = ? AND user_id = ?'),
-  snapshotPersonalRunItems: db.prepare(
+  markRunStarted: db.prepare('INSERT OR IGNORE INTO run_starts (checklist_id, user_id) VALUES (?, ?)'),
+  getRunStarted: db.prepare('SELECT started_at FROM run_starts WHERE checklist_id = ? AND user_id = ?'),
+  clearRunStarted: db.prepare('DELETE FROM run_starts WHERE checklist_id = ? AND user_id = ?'),
+  insertRun: db.prepare(
+    `INSERT INTO checklist_runs (checklist_id, user_id, title, started_at, total_items, checked_items, personal)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ),
+  snapshotRunItems: db.prepare(
     `INSERT INTO checklist_run_items (run_id, text, checked, position)
-     SELECT @run, ci.text, EXISTS(SELECT 1 FROM item_checks k WHERE k.item_id = ci.id AND k.user_id = @me), ci.position
+     SELECT @run, ci.text, EXISTS(SELECT 1 FROM item_checks k WHERE k.item_id = ci.id AND k.user_id = @actor), ci.position
        FROM checklist_items ci WHERE ci.checklist_id = @id`
+  ),
+  copyItems: db.prepare(
+    `INSERT INTO checklist_items (checklist_id, text, position)
+     SELECT ?, text, position FROM checklist_items WHERE checklist_id = ?`
   ),
 
   // Live runs: the owner's roster for a list. A row is a roster entry; joined_at marks who is in
@@ -169,7 +172,7 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-function serializeItem(row: ItemRow) {
+function serializeItem(row: CheckedItem) {
   return { id: row.id, text: row.text, checked: Boolean(row.checked), position: row.position }
 }
 
@@ -192,17 +195,21 @@ function loadChecklist(req: AuthedRequest, res: Response, id: number, need: Acce
   return { ...row, access: resolved.access, scope: resolved.scope }
 }
 
-/** Items with `checked` reflecting the run the user is in: the common run or their own. */
-function itemsFor(checklist: LoadedChecklist, userId: number): ItemRow[] {
+/** Items with `checked` reflecting the run the user is in: the owner's checks in a common run, their own otherwise. */
+function itemsFor(checklist: LoadedChecklist, userId: number): CheckedItem[] {
   return (
     checklist.scope === 'personal'
       ? statements.listItemsPersonal.all({ me: userId, id: checklist.id })
-      : statements.listItems.all(checklist.id)
-  ) as ItemRow[]
+      : statements.listItemsCommon.all({ owner: checklist.user_id, id: checklist.id })
+  ) as CheckedItem[]
 }
 
-function itemFor(checklist: LoadedChecklist, userId: number, itemId: number): ItemRow {
-  return (checklist.scope === 'personal' ? statements.findItemPersonal.get({ me: userId, id: itemId }) : statements.findItem.get(itemId)) as ItemRow
+function itemFor(checklist: LoadedChecklist, userId: number, itemId: number): CheckedItem {
+  return (
+    checklist.scope === 'personal'
+      ? statements.findItemPersonal.get({ me: userId, id: itemId })
+      : statements.findItemCommon.get({ owner: checklist.user_id, id: itemId })
+  ) as CheckedItem
 }
 
 type LivePerson = {
@@ -391,7 +398,7 @@ checklistsRouter.post('/:id/duplicate', (req, res) => {
     return id
   })()
   const row = statements.findChecklist.get(newId) as ChecklistRow
-  const items = (statements.listItems.all(newId) as ItemRow[]).map(serializeItem)
+  const items = (statements.listItemsCommon.all({ owner: me.id, id: newId }) as CheckedItem[]).map(serializeItem)
   res.status(201).json({
     id: row.id,
     title: row.title,
@@ -419,25 +426,18 @@ checklistsRouter.post('/:id/reset', (req, res) => {
   const items = itemsFor(checklist, me.id)
   const checkedCount = items.filter((i) => i.checked).length
   const personal = checklist.scope === 'personal'
+  // Whose checks this reset clears: the owner's in a common run, the grantee's in their own.
+  const actor = personal ? me.id : checklist.user_id
   db.transaction(() => {
     if (checkedCount > 0) {
-      const started = (personal ? statements.getPersonalStarted.get(checklist.id, me.id) : statements.getRunStarted.get(checklist.id)) as
-        | { started_at?: string | null; run_started_at?: string | null }
-        | undefined
-      const startedAt = started?.started_at ?? started?.run_started_at ?? null
-      const runId = Number(statements.insertRun.run(checklist.id, me.id, checklist.title, startedAt, items.length, checkedCount, personal ? 1 : 0).lastInsertRowid)
-      if (personal) statements.snapshotPersonalRunItems.run({ run: runId, me: me.id, id: checklist.id })
-      else {
-        statements.snapshotRunItems.run(runId, checklist.id)
-        statements.insertRunParticipants.run({ run: runId, list: checklist.id, owner: checklist.user_id })
-      }
+      const started = statements.getRunStarted.get(checklist.id, actor) as { started_at?: string | null } | undefined
+      const runId = Number(statements.insertRun.run(checklist.id, me.id, checklist.title, started?.started_at ?? null, items.length, checkedCount, personal ? 1 : 0).lastInsertRowid)
+      statements.snapshotRunItems.run({ run: runId, actor, id: checklist.id })
+      if (!personal) statements.insertRunParticipants.run({ run: runId, list: checklist.id, owner: checklist.user_id })
     }
-    if (personal) {
-      statements.resetPersonalChecks.run(me.id, checklist.id)
-      statements.clearPersonalStarted.run(checklist.id, me.id)
-    } else {
-      statements.resetItems.run(checklist.id)
-      statements.clearRunStarted.run(checklist.id)
+    statements.resetChecks.run(actor, checklist.id)
+    statements.clearRunStarted.run(checklist.id, actor)
+    if (!personal) {
       statements.touchChecklist.run(checklist.id)
       statements.endLiveRun.run(checklist.id) // the run is over; the roster stays for the next one
     }
@@ -463,7 +463,7 @@ checklistsRouter.post('/:id/items', (req, res) => {
   statements.touchChecklist.run(checklist.id)
   const item = statements.findItem.get(Number(info.lastInsertRowid)) as ItemRow
   notifyChanged(req, checklist.id)
-  res.status(201).json(serializeItem(item))
+  res.status(201).json(serializeItem({ ...item, checked: 0 }))
 })
 
 checklistsRouter.patch('/:id/items/:itemId', (req, res) => {
@@ -489,16 +489,13 @@ checklistsRouter.patch('/:id/items/:itemId', (req, res) => {
     statements.updateItemText.run(text, item.id)
   }
   if (typeof body?.checked === 'boolean') {
-    if (checklist.scope === 'personal') {
-      if (body.checked) {
-        statements.setPersonalCheck.run(item.id, me.id)
-        statements.markPersonalStarted.run(checklist.id, me.id)
-      } else {
-        statements.clearPersonalCheck.run(item.id, me.id)
-      }
+    // Whose checks this is: the owner's in a common run, the grantee's in their own.
+    const actor = checklist.scope === 'personal' ? me.id : checklist.user_id
+    if (body.checked) {
+      statements.setCheck.run(item.id, actor)
+      statements.markRunStarted.run(checklist.id, actor)
     } else {
-      statements.updateItemChecked.run(body.checked ? 1 : 0, item.id)
-      if (body.checked) statements.markRunStarted.run(checklist.id)
+      statements.clearCheck.run(item.id, actor)
     }
   }
   // Personal checks are invisible to others, so they shouldn't reorder the owner's list.
@@ -530,7 +527,7 @@ checklistsRouter.post('/:id/items/reorder', (req, res) => {
   const checklist = loadChecklist(req as unknown as AuthedRequest, res, Number(req.params.id), 'edit')
   if (!checklist) return
   const order = (req.body as Record<string, unknown>)?.order
-  const items = statements.listItems.all(checklist.id) as ItemRow[]
+  const items = statements.listItemsCommon.all({ owner: checklist.user_id, id: checklist.id }) as ItemRow[]
   const valid =
     Array.isArray(order) &&
     order.length === items.length &&

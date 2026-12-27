@@ -348,5 +348,47 @@ export const migrations: Migration[] = [
         ALTER TABLE live_run_members DROP COLUMN ever_joined;
       `)
     }
+  },
+  {
+    version: 9,
+    name: 'one check store: common checks become the owner’s item_checks rows',
+    // Common checks lived in checklist_items.checked and personal checks in item_checks;
+    // every read/write/reset branched on scope. There is one store now: a common run is
+    // the owner's item_checks rows, a personal run is the grantee's. Run starts likewise
+    // unify into run_starts (the old personal_run_starts), keyed by whoever's checks they
+    // time — the owner for a common run, the grantee for a personal one. Backfill first,
+    // then rebuild checklist_items without `checked` (SQLite can't drop a column's
+    // constraint in place) and drop checklists.run_started_at.
+    up(db) {
+      // personal_run_starts already has the unified shape; only the name was personal.
+      db.exec('ALTER TABLE personal_run_starts RENAME TO run_starts')
+      db.exec(`
+        -- Common checks become the owner's item_checks rows.
+        INSERT OR IGNORE INTO item_checks (item_id, user_id)
+          SELECT ci.id, c.user_id
+            FROM checklist_items ci JOIN checklists c ON c.id = ci.checklist_id
+           WHERE ci.checked = 1;
+
+        -- The old per-list run start becomes the owner's run start.
+        INSERT OR IGNORE INTO run_starts (checklist_id, user_id, started_at)
+          SELECT id, user_id, run_started_at FROM checklists WHERE run_started_at IS NOT NULL;
+      `)
+
+      db.exec(`
+        CREATE TABLE checklist_items_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          checklist_id INTEGER NOT NULL REFERENCES checklists(id) ON DELETE CASCADE,
+          text TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO checklist_items_new (id, checklist_id, text, position, created_at)
+          SELECT id, checklist_id, text, position, created_at FROM checklist_items;
+        DROP TABLE checklist_items;
+        ALTER TABLE checklist_items_new RENAME TO checklist_items;
+        CREATE INDEX idx_checklist_items_checklist ON checklist_items(checklist_id);
+        ALTER TABLE checklists DROP COLUMN run_started_at;
+      `)
+    }
   }
 ]
