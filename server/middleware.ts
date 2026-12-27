@@ -21,7 +21,15 @@ export function parseCookies(req: { headers: IncomingHttpHeaders }): Record<stri
   for (const chunk of (req.headers.cookie ?? '').split(';')) {
     const idx = chunk.indexOf('=')
     if (idx === -1) continue
-    out[chunk.slice(0, idx).trim()] = decodeURIComponent(chunk.slice(idx + 1).trim())
+    const raw = chunk.slice(idx + 1).trim()
+    // A malformed escape (e.g. `Cookie: rerun_session=%`) makes decodeURIComponent throw.
+    // Uncaught, that 500s every authed route and crashes the process from the WebSocket
+    // upgrade handler. Keep the raw value instead: it can never match a real session hash.
+    try {
+      out[chunk.slice(0, idx).trim()] = decodeURIComponent(raw)
+    } catch {
+      out[chunk.slice(0, idx).trim()] = raw
+    }
   }
   return out
 }
